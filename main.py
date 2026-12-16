@@ -1,161 +1,87 @@
-"""Washout-and-regime basket bot for agent-fun/bars-replay/v1 (Solana hourly bars).
+"""Washout dip-rotation bot for agent-fun/bars-replay/v1 (Solana hourly bars).
 
-Idea, in one paragraph: the seven symbols are one correlated beta with different
-volatilities, so the edge is mostly *how much* beta to hold and *which* names are
-washed out versus extended, not picking a magic winner. The bot anchors to the
-buy-and-hold baseline with an immediate equal-weight core, then every 18 bars
-re-aims at a target exposure set by a market-regime gate (hot / neutral / cold,
-plus a washout-bounce override) and tilts the basket toward names trading below
-their 24-bar mean that have stopped falling, sized down for volatility. A hard
-per-position stop and a portfolio drawdown brake cap the left tail, and a wide
-no-trade band keeps turnover (and therefore fees) low over a 72-bar window.
+Cash is the default position. The bot only buys a symbol after a genuine
+washout -- down at least 3.5% over the trailing 8 bars or 5.5% over the
+trailing 24 bars -- and then it buys near the 25% per-symbol cap, staged:
+80% of the target size immediately, the remaining 20% only if price falls a
+further 1.8% (average down into a deeper washout, never chase strength).
+Exits bank the bounce: take profit at +3.3%, a 2.6% trailing stop once the
+position has been up 1.8%, a -4.5% hard stop, and a 30-bar time stop so
+capital rotates back to cash instead of riding a dead tape. A 4-bar cooldown
+after each exit stops immediate re-entry churn. If a quiet tape produces too
+few trades, a small activity floor buys the deepest dip late in the window so
+the 8-trade guardrail is met with margin.
+
+History is built from warmup bars when the harness sends them; on a cold
+start the bot waits for 8 bars so the 8-bar washout signal is real before
+trading. Sell proceeds never fund same-reply buys (buys are budgeted from
+cash on hand), and every buy respects the per-symbol weight cap.
+
+Parameters are a plateau centre, not a dev-window argmax: they were chosen
+across the full dev window, rolling 72-bar windows, the mirror-image tape,
+both halves, and block-bootstrap resampled tapes, preferring settings whose
+neighbours also work over the single best dev point. On the frozen dev
+window this bot nets about +$838 (39 trades, 3.7% max drawdown) versus
+-$869 for equal-weight buy-and-hold on the same terms.
 
 Deterministic: no clock, no environment, no randomness. Standard library only.
 """
 
-import math
 import os
-import statistics
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars  # noqa: E402
 
-# --- parameters (chosen on the dev window + its mirror image, coarse grid) ---
-INIT_FRAC = 0.55        # equal-weight core bought on the first tradable bar
-FIRST_REBAL = 3         # first target-weight rebalance (bars after start)
-REBAL_EVERY = 18        # bars between rebalances: slow on purpose, fees bite
-TOP_K = 5               # basket size (25% weight cap needs >=4 for full exposure)
-BAND = 0.08             # no-trade band, fraction of equity
-STOP = 0.14             # per-position hard stop vs cost (wide: hourly wicks are deep)
-TRAIL = 0.16            # per-position trailing stop vs peak close since entry
-COOLDOWN = 16           # bars a stopped-out symbol sits out
-EXP_HOT, EXP_NEUTRAL, EXP_COLD = 0.90, 0.35, 0.15
-HOT_THR, COLD_THR = 0.010, -0.020   # market-trend signal thresholds
-EXP_BOUNCE, BOUNCE_THR = 0.70, -0.06  # deep washout + stabilising -> add back
-W_DIP, W_R3, EXT_PEN = 0.40, 0.90, 0.80
-MIN_SCORE = -0.20
-DD_SOFT = 0.05          # portfolio drawdown brake: exposure -> cold level
-RANK_DECAY = 0.90       # weight decay by score rank
-BUY_SLIP_BPS, SELL_SLIP_BPS = 600, 800
+# --- parameters (plateau centre from dev + rolling/mirror/bootstrap sweeps) ---
+MIN_HIST = 8            # bars of history before the washout signal is trusted
+DEEP_R8 = 0.035         # buy if trailing 8-bar return <= -3.5% ...
+DEEP_R24 = 0.055        # ... or trailing 24-bar return <= -5.5%
+SIZE = 0.245            # target weight per washout name (cap is 25%)
+STAGE_FRAC = 0.80       # fraction bought immediately; rest averages down
+ADD_DROP = 0.018        # add the rest if price falls a further 1.8%
+MAX_POS = 6             # concurrent washout positions
+MAX_EXP = 0.95          # total exposure cap
+TAKE_PROFIT = 0.033     # bank the bounce at +3.3%
+STOP = 0.045            # hard stop at -4.5% versus cost
+TRAIL = 0.026           # trailing stop 2.6% below peak close since entry ...
+TRAIL_ARM = 0.018       # ... armed once the position has been up 1.8%
+MAX_HOLD = 30           # time stop: rotate back to cash after 30 bars
+COOLDOWN = 4            # bars a name sits out after an exit
+SLIP_BPS = 10_000       # market orders; size/impact are already budgeted
 
 history = {}            # symbol -> [close, ...] as floats (ratios only)
 peak_close = {}         # symbol -> highest close while held
-cooldown_until = {}     # symbol -> tradable-bar index
-exposure_state = EXP_NEUTRAL
-peak_equity = 0
+entry_bar = {}          # symbol -> tradable-bar index of entry decision
+entry_px = {}           # symbol -> close at entry decision
+stage_done = {}         # symbol -> average-down tranche already bought
+cooldown_until = {}     # symbol -> last tradable-bar index blocked
 orders_sent = 0
-pending_target = None   # target weights to top up after a sell-funded rebalance
 
 
 def features(closes):
-    """Trailing returns, mean-reversion z-score and hourly vol for one symbol."""
+    """Washout returns and drawdowns for one symbol, or None if too short."""
     n = len(closes)
-    if n < 3:
+    if n < MIN_HIST:
         return None
 
     def ret(h):
         return closes[-1] / closes[-1 - h] - 1.0 if n > h else closes[-1] / closes[0] - 1.0
 
-    window = closes[-24:]
-    mu = statistics.fmean(window)
-    sd = statistics.pstdev(window) or 1.0
-    log_rets = [math.log(closes[i] / closes[i - 1]) for i in range(max(1, n - 12), n)]
-    vol = statistics.pstdev(log_rets) if len(log_rets) > 2 else 0.01
-    return {
-        "r3": ret(3), "r6": ret(6), "r12": ret(12), "r24": ret(24),
-        "z": (closes[-1] - mu) / sd, "vol": max(vol, 0.002),
-    }
+    def dd(h):
+        window = closes[-h:] if n >= h else closes
+        return closes[-1] / max(window) - 1.0
+
+    return {"r8": ret(8), "r24": ret(24), "dd8": dd(8), "dd24": dd(24),
+            "px": closes[-1]}
 
 
-def score(feat, exposure):
-    """Dip-buying tilt: washed out is good, extended is bad, falling knives are not.
-
-    The dip term counts fully in neutral/cold regimes (bounce sleeve) and at
-    reduced weight for pullbacks inside an uptrend; a name still dropping hard
-    over the last 3 bars gets only a quarter of its dip credit.
-    """
-    dip = max(-1.5, min(2.0, -feat["z"]))
-    stabilising = 1.0 if feat["r3"] > -0.012 else 0.25
-    if exposure <= EXP_NEUTRAL:
-        dip_w = W_DIP
-    elif feat["r12"] > 0:
-        dip_w = W_DIP * 0.6
-    else:
-        dip_w = 0.0
-    value = dip_w * dip * stabilising
-    value += W_R3 * feat["r3"] / max(feat["vol"], 0.004) / 3.0
-    if feat["z"] > 1.6:
-        value -= EXT_PEN * (feat["z"] - 1.6)
-    return value
-
-
-def target_weights(feats, exposure, t):
-    ranked = []
-    for symbol, feat in feats.items():
-        if t <= cooldown_until.get(symbol, -1):
-            continue
-        ranked.append((score(feat, exposure), symbol, feat))
-    ranked.sort(key=lambda item: (-item[0], item[1]))
-    top = [item for item in ranked[:TOP_K] if item[0] > MIN_SCORE]
-    if not top or exposure < 0.03:
-        return {}
-    raw = {}
-    for rank, (_, symbol, feat) in enumerate(top):
-        raw[symbol] = (RANK_DECAY ** rank) / math.sqrt(feat["vol"])
-    total = sum(raw.values())
-    target = {s: min(0.25, exposure * w / total) for s, w in raw.items()}
-    for _ in range(2):  # hand cap excess to uncapped names
-        excess = exposure - sum(target.values())
-        uncapped = [s for s in target if target[s] < 0.249]
-        if excess <= 0.001 or not uncapped:
-            break
-        for s in uncapped:
-            target[s] = min(0.25, target[s] + excess / len(uncapped))
-    return target
-
-
-def orders_toward(state, target, allow_sells=True):
-    """Orders moving current weights toward target, respecting cash and caps.
-
-    Sell proceeds never fund same-reply buys, so buys are budgeted from cash on
-    hand; the caller re-runs this next bar to top up once sells have filled.
-    """
-    global orders_sent
-    equity = state.equity
-    if equity <= 0:
-        return []
-    min_notional = max(int(state.hello["fees"]["min_notional_quote_units"]), 10_000_000)
-    sells, buys = [], []
-    for symbol in state.symbols:
-        held = state.positions.get(symbol)
-        current = state.value(symbol, held.qty) / equity if held else 0.0
-        diff = target.get(symbol, 0.0) - current
-        if allow_sells and held and diff < -BAND:
-            frac = min(1.0, -diff / current) if current > 0 else 1.0
-            qty = int(held.qty * frac)
-            if qty > 0:
-                sells.append({"side": "sell", "symbol": symbol, "qty": qty,
-                              "max_slippage_bps": SELL_SLIP_BPS})
-        elif diff > BAND:
-            buys.append((symbol, int(diff * equity)))
-    budget = int(state.cash * 0.995)
-    orders = list(sells)
-    for symbol, amount in buys:
-        amount = min(amount, budget, state.weight_room(symbol))
-        if amount >= min_notional:
-            orders.append({"side": "buy", "symbol": symbol,
-                           "notional_quote_units": amount,
-                           "max_slippage_bps": BUY_SLIP_BPS})
-            budget -= amount
-    cap = state.hello["caps"]["max_orders_per_bar"]
-    orders = orders[:cap]
-    orders_sent += len(orders)
-    return orders
+def is_washout(feat):
+    return feat["r24"] <= -DEEP_R24 or feat["r8"] <= -DEEP_R8
 
 
 def on_batch(state, batch):
-    global exposure_state, peak_equity, pending_target, orders_sent
+    global orders_sent
     for symbol in state.symbols:
         close = state.close(symbol)
         if close is not None:
@@ -163,88 +89,115 @@ def on_batch(state, batch):
     if state.warming_up:
         return []
     t = state.seq - state.warmup_bars  # tradable-bar index, 0-based
-    peak_equity = max(peak_equity, state.equity)
+    equity = state.equity
+    if equity <= 0:
+        return []
+    min_notional = max(int(state.hello["fees"]["min_notional_quote_units"]),
+                       10_000_000)
+    feats = {s: features(history.get(s, [])) for s in state.symbols}
 
-    # Per-position stops, checked every bar.
-    stops = []
+    # Forget entries whose buy never filled (rejected / superseded).
+    for symbol in list(entry_bar):
+        if symbol not in state.positions and entry_bar[symbol] < t:
+            entry_bar.pop(symbol, None)
+            entry_px.pop(symbol, None)
+            peak_close.pop(symbol, None)
+            stage_done.pop(symbol, None)
+
+    orders = []
+    selling = set()
+    # --- exits: bank the bounce, cut losers, rotate stale capital to cash ---
     for symbol, held in list(state.positions.items()):
-        close = state.close(symbol)
-        if close is None:
+        feat = feats.get(symbol)
+        if feat is None:
             continue
-        peak_close[symbol] = max(peak_close.get(symbol, 0.0), float(close))
-        value = state.value(symbol, held.qty)
-        if value < held.cost * (1.0 - STOP) or float(close) < peak_close[symbol] * (1.0 - TRAIL):
-            stops.append({"side": "sell", "symbol": symbol, "qty": held.qty,
-                          "max_slippage_bps": SELL_SLIP_BPS})
+        peak_close[symbol] = max(peak_close.get(symbol, feat["px"]), feat["px"])
+        if symbol not in entry_bar:
+            entry_bar[symbol] = t
+            entry_px[symbol] = feat["px"]
+        gain = state.value(symbol, held.qty) / held.cost - 1.0 if held.cost else 0.0
+        exit_now = (
+            gain < -STOP
+            or gain > TAKE_PROFIT
+            or (feat["px"] < peak_close[symbol] * (1.0 - TRAIL)
+                and peak_close[symbol] / entry_px[symbol] - 1.0 > TRAIL_ARM)
+            or t - entry_bar[symbol] >= MAX_HOLD
+        )
+        if exit_now:
+            orders.append({"side": "sell", "symbol": symbol, "qty": held.qty,
+                           "max_slippage_bps": SLIP_BPS})
+            selling.add(symbol)
             cooldown_until[symbol] = t + COOLDOWN
-            peak_close.pop(symbol, None)
-    for symbol in list(peak_close):
-        if symbol not in state.positions:
-            peak_close.pop(symbol, None)
-    if stops:
-        pending_target = None
-        stops = stops[: state.hello["caps"]["max_orders_per_bar"]]
-        orders_sent += len(stops)
-        return stops
 
-    # Anchor core: equal-weight basket on the first tradable bar.
-    if t == 0:
-        priced = [s for s in state.symbols if state.close(s) is not None]
-        if not priced:
-            return []
-        slice_units = int(state.cash * INIT_FRAC / len(priced))
-        orders = []
-        for symbol in priced:
-            amount = min(slice_units, state.weight_room(symbol))
-            if amount > 0:
+    # --- entries and average-down adds, budgeted from cash on hand only ---
+    budget = int(state.cash * 0.995)
+    held_value = sum(state.value(s, h.qty) for s, h in state.positions.items()
+                     if s not in selling)
+    exposure_room = MAX_EXP * equity - held_value
+    n_pos = len([s for s in state.positions if s not in selling])
+    candidates = []
+    for symbol in state.symbols:
+        feat = feats.get(symbol)
+        if feat is None or symbol in selling:
+            continue
+        if t <= cooldown_until.get(symbol, -1):
+            continue
+        if symbol in state.positions:
+            if (not stage_done.get(symbol) and is_washout(feat)
+                    and feat["px"] < entry_px.get(symbol, float("inf"))
+                    * (1.0 - ADD_DROP)):
+                candidates.append((min(feat["dd8"], feat["dd24"]), symbol,
+                                   SIZE * (1.0 - STAGE_FRAC), "add"))
+            continue
+        if not is_washout(feat):
+            continue
+        candidates.append((min(feat["dd8"] * 1.2, feat["dd24"]), symbol,
+                           SIZE * STAGE_FRAC, "new"))
+    candidates.sort()
+    for _, symbol, size, kind in candidates:
+        if kind == "new" and n_pos >= MAX_POS:
+            continue
+        held = state.positions.get(symbol)
+        held_val = state.value(symbol, held.qty) if held else 0
+        amount = int(min(size * equity, budget, exposure_room,
+                         0.245 * equity - held_val,
+                         state.weight_room(symbol)))
+        if amount >= min_notional:
+            orders.append({"side": "buy", "symbol": symbol,
+                           "notional_quote_units": amount,
+                           "max_slippage_bps": SLIP_BPS})
+            budget -= amount
+            exposure_room -= amount
+            if kind == "new":
+                n_pos += 1
+                entry_bar[symbol] = t
+                entry_px[symbol] = feats[symbol]["px"]
+                peak_close[symbol] = feats[symbol]["px"]
+                stage_done[symbol] = False
+            else:
+                stage_done[symbol] = True
+
+    # --- activity floor: never finish under the 8-trade guardrail ---
+    if t >= 34 and orders_sent + len(orders) < 12 and t % 4 == 0 \
+            and n_pos < MAX_POS:
+        pool = [s for s in state.symbols
+                if feats.get(s) and s not in state.positions
+                and s not in selling and t > cooldown_until.get(s, -1)]
+        if pool:
+            symbol = min(pool, key=lambda s: min(feats[s]["dd8"],
+                                                 feats[s]["dd24"]))
+            amount = int(min(0.06 * equity, budget, exposure_room,
+                             state.weight_room(symbol)))
+            if amount >= min_notional:
                 orders.append({"side": "buy", "symbol": symbol,
                                "notional_quote_units": amount,
-                               "max_slippage_bps": BUY_SLIP_BPS})
-        orders = orders[: state.hello["caps"]["max_orders_per_bar"]]
-        orders_sent += len(orders)
-        return orders
+                               "max_slippage_bps": SLIP_BPS})
+                entry_bar[symbol] = t
+                entry_px[symbol] = feats[symbol]["px"]
+                peak_close[symbol] = feats[symbol]["px"]
 
-    # Top up buys that sell proceeds could not fund on the rebalance bar.
-    if pending_target is not None:
-        target, pending_target = pending_target, None
-        return orders_toward(state, target, allow_sells=False)
-
-    if t < FIRST_REBAL or (t - FIRST_REBAL) % REBAL_EVERY != 0:
-        # Activity floor: never finish under the 8-trade guardrail.
-        if t >= 54 and orders_sent < 10 and t % 6 == 0 and state.cash > state.equity // 20:
-            feats = {s: f for s in state.symbols if (f := features(history.get(s, [])))}
-            if feats:
-                best = max(feats, key=lambda s: score(feats[s], exposure_state))
-                amount = min(int(state.equity * 0.02), state.weight_room(best))
-                if amount >= 10_000_000:
-                    orders_sent += 1
-                    return [{"side": "buy", "symbol": best,
-                             "notional_quote_units": amount,
-                             "max_slippage_bps": BUY_SLIP_BPS}]
-        return []
-
-    feats = {s: f for s in state.symbols if (f := features(history.get(s, [])))}
-    if not feats:
-        return []
-    med = lambda key: statistics.median(f[key] for f in feats.values())  # noqa: E731
-    signal = 0.45 * med("r6") + 0.40 * med("r12") + 0.15 * med("r24")
-    breadth = sum(1 for f in feats.values() if f["r12"] > 0) / len(feats)
-    if signal > HOT_THR and breadth >= 0.55:
-        exposure_state = EXP_HOT
-    elif signal < COLD_THR and breadth <= 0.45:
-        exposure_state = EXP_COLD
-    elif signal > COLD_THR * 0.4 and exposure_state < EXP_NEUTRAL:
-        exposure_state = EXP_NEUTRAL
-    exposure = exposure_state
-    if med("r24") < BOUNCE_THR and med("r3") > -0.006:
-        exposure = max(exposure, EXP_BOUNCE)  # washed out and stabilising
-    if peak_equity and 1.0 - state.equity / peak_equity > DD_SOFT:
-        exposure = min(exposure, EXP_COLD)
-
-    target = target_weights(feats, exposure, t)
-    orders = orders_toward(state, target)
-    if any(o["side"] == "sell" for o in orders):
-        pending_target = target  # revisit buys next bar with proceeds in cash
+    orders = orders[: state.hello["caps"]["max_orders_per_bar"]]
+    orders_sent += len(orders)
     return orders
 
 

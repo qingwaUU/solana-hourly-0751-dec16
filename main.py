@@ -1,323 +1,280 @@
-"""Washout dip rotation for Solana hourly bars (agent-fun/bars-replay/v1).
+"""Washout dip rotation for the agent-fun/bars-replay/v1 protocol.
 
-Two-tier, cash-default dip buying over seven Solana-ecosystem symbols:
-
-* Deep tier -- a genuine washout (down >= 3.5% over 8 bars or >= 5.5% over
-  24 bars) is bought toward a 24.5% of equity target, staged: 85% of the
-  target immediately, the remaining 15% only as an average-down add if
-  price falls a further 1.8% below the entry close while still washed out.
-* Shallow/calm tier -- a milder dip (down >= 2.5% over 6 bars) whose last
-  bar was not down is bought at 18% of equity in a single order, with
-  tighter exits.
-
-Each tier has its own hard stop, take-profit, armed trailing stop and time
-stop, all measured versus cost; every exit starts a 4-bar cooldown for that
-symbol. At most 6 positions, 95% total exposure, 24.5% per name; buys are
-budgeted from cash on hand (sell proceeds never fund same-bar buys). An
-activity floor tops up order count on a quiet tape.
-
-Deterministic, standard library only: no clock, no environment, no random.
+Cash is the default position. Two dip tiers are bought in a single
+full-size order (never staged, never added to): a deep washout tier
+(down >= 3.5% over 8 bars or >= 5.0% over 24 bars, 24.5% of equity)
+and a shallow/calm tier (down >= 2.5% over 6 bars with the last bar
+not down, 21% of equity). Each tier exits on its own take-profit,
+stop, trailing stop and time stop; a profitable exit cools the
+symbol down for 4 bars, a non-profitable one for 6. Buys are funded
+from 99.5% of cash on hand (sell proceeds never fund same-reply
+buys), total exposure is capped at 97% of equity, each name at
+24.5%, and at most 6 positions are held. An activity floor buys the
+deepest dip in small size if a quiet tape has produced too few
+orders. Deterministic, standard library only: no clock, no
+environment, no randomness, no network.
 """
 
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+)
 import makefun_bars
 
-# --- sizing / risk constants -------------------------------------------------
-MIN_ORDER = 10_000_000          # $10 in quote units (6 decimals)
-MAX_ORDERS = 16                 # protocol cap per bar
-MAX_POSITIONS = 6
-EXPOSURE_CAP = 0.95             # total held + new buys, fraction of equity
-PER_NAME_CAP = 0.245            # per-symbol cap, fraction of equity
-CASH_BUDGET_FRAC = 0.995        # spend at most this fraction of cash per bar
+# Module-level bookkeeping, advanced one batch at a time.
+_closes = {}  # symbol -> [close, ...], warmup batches included
+_tracking = {}  # symbol -> {"entry_t", "entry_px", "peak", "tier"}
+_cooldown_until = {}  # symbol -> last bar index still cooling down
+_t = 0  # bar index counting only non-warmup batches, from 0
+_orders_sent = 0  # total orders returned so far
 
-DEEP_TARGET = 0.245             # deep-tier target weight
-DEEP_FIRST = 0.85 * 0.245       # first staged buy, fraction of equity
-DEEP_ADD = 0.245 * 0.15         # average-down add, fraction of equity
-SHALLOW_SIZE = 0.18             # shallow-tier single buy, fraction of equity
-ADD_DROP = 0.018                # add only if close < entry_px * (1 - this)
+_MIN_NOTIONAL = 10_000_000  # $10 in quote units (1e6 = $1)
+_MAX_POSITIONS = 6
+_PER_NAME_CAP = 0.245  # fraction of equity
+_EXPOSURE_CAP = 0.97  # fraction of equity
+# No slippage guard: the strategy wants its orders filled, so the
+# bound is set to the protocol maximum (100%).
+_MAX_SLIPPAGE_BPS = 10_000
 
-MIN_HIST = 8                    # closes of history required to be a candidate
-COOLDOWN_BARS = 4               # no re-entry while t <= exit_t + this
-
-ACTIVITY_START_T = 34           # activity floor arms at this tradable bar
-ACTIVITY_MIN_ORDERS = 12        # ...if fewer orders than this sent so far
-ACTIVITY_SIZE = 0.06            # floor buy size, fraction of equity
-
-# Per-tier exit rules, all versus cost except the trailing stop, which is
-# versus the peak close since entry and only arms once the peak is `arm`
-# above the entry close. `hold` is a time stop in bars since the entry
-# decision bar.
-TIERS = {
-    "deep": {"stop": -0.045, "take_profit": 0.033, "trail": 0.026,
-             "arm": 0.018, "hold": 30},
-    "shal": {"stop": -0.03, "take_profit": 0.025, "trail": 0.018,
-             "arm": 0.01, "hold": 18},
+# Per-tier parameters. "size" is the entry notional as a fraction of
+# equity; the rest drive the exits: take profit / stop versus cost,
+# trailing stop below the peak close once the peak is "trail_arm"
+# above the entry close, and the maximum hold in bars.
+_TIERS = {
+    "deep": {
+        "size": 0.245,
+        "take_profit": 0.036,
+        "stop": 0.040,
+        "trail": 0.020,
+        "trail_arm": 0.018,
+        "max_hold": 30,
+    },
+    "shal": {
+        "size": 0.21,
+        "take_profit": 0.025,
+        "stop": 0.030,
+        "trail": 0.018,
+        "trail_arm": 0.010,
+        "max_hold": 21,
+    },
 }
 
-# --- mutable bot state (module level; one process per run) -------------------
-_history = {}       # symbol -> list of closes (floats), warmup included
-_track = {}         # symbol -> {entry_t, entry_px, peak, kind, stage_done}
-_cooldown = {}      # symbol -> last bar index (inclusive) with no re-entry
-_tradable_seen = 0  # non-warmup batches seen; bar index t = this - 1
-_orders_sent = 0    # total orders returned so far
 
-
-def _features(closes):
-    """Trailing returns r_h and drawdowns dd_h from the close history."""
-    last = closes[-1]
-    feats = {}
-    for h in (1, 6, 8, 24):
-        base = closes[-1 - h] if len(closes) > h else closes[0]
-        feats["r%d" % h] = last / base - 1.0
-    for h in (8, 24):
-        feats["dd%d" % h] = last / max(closes[-h:]) - 1.0
-    return feats
-
-
-def _is_deep(feats):
-    """Deep washout signal: -3.5% over 8 bars or -5.5% over 24 bars."""
-    return feats["r8"] <= -0.035 or feats["r24"] <= -0.055
-
-
-def _buy(symbol, amount):
-    return {
-        "side": "buy",
-        "symbol": symbol,
-        "notional_quote_units": amount,
-        "max_slippage_bps": 10000,
-    }
-
-
-def _sell(symbol, qty):
-    return {
-        "side": "sell",
-        "symbol": symbol,
-        "qty": qty,
-        "max_slippage_bps": 10000,
-    }
+def _buy_amount(size, equity, budget, exposure_room):
+    """Notional for one new buy: the tier size, bounded by the cash
+    budget, the remaining exposure room, and the per-name cap (the
+    symbol is not held yet, so its held value is 0)."""
+    return int(
+        min(
+            size * equity,
+            budget,
+            exposure_room,
+            _PER_NAME_CAP * equity - 0,
+        )
+    )
 
 
 def on_batch(state, batch):
-    global _tradable_seen, _orders_sent
+    global _t, _orders_sent
 
-    # Universe: the symbols the harness says exist (dict keys or a sequence),
-    # falling back to whatever has a latest bar.
-    raw_symbols = getattr(state, "symbols", None)
-    if isinstance(raw_symbols, dict):
-        symbols = list(raw_symbols.keys())
-    elif raw_symbols:
-        symbols = list(raw_symbols)
-    else:
-        symbols = list(state.latest.keys())
-
-    # Record closes every batch, warmup included, so signals are warm by the
-    # first tradable bar.
-    closes_now = {}
-    for symbol in symbols:
-        bar = state.latest.get(symbol)
-        if bar is None:
-            continue
-        close = float(bar["c"])
-        closes_now[symbol] = close
-        _history.setdefault(symbol, []).append(close)
+    # Record history for every symbol every batch, warmup included.
+    for symbol in state.symbols:
+        close = state.close(symbol)
+        if close is not None:
+            _closes.setdefault(symbol, []).append(float(close))
 
     if state.warming_up:
         return []
 
-    _tradable_seen += 1
-    t = _tradable_seen - 1  # first tradable bar is t=0, any warmup length
-    equity = state.equity
-    cash = state.cash
-    positions = state.positions
+    t = _t
 
-    # Drop tracking for symbols no longer held (exit filled, or a buy that
-    # never filled); the entry bar itself is exempt so a just-placed buy
-    # keeps its tracking until it can appear in positions.
-    for symbol in list(_track):
-        if symbol not in positions and _track[symbol]["entry_t"] < t:
-            del _track[symbol]
+    # Forget tracking for symbols no longer held (the position was
+    # sold, or a buy never filled). Checked at bar start; a symbol
+    # bought on this very bar has entry_t == t and is kept.
+    for symbol in list(_tracking):
+        if symbol not in state.positions and _tracking[symbol]["entry_t"] < t:
+            del _tracking[symbol]
 
-    # Peak close since entry, for the trailing stop.
-    for symbol, track in _track.items():
-        if symbol in positions and symbol in closes_now:
-            if closes_now[symbol] > track["peak"]:
-                track["peak"] = closes_now[symbol]
-
-    feats = {
-        symbol: _features(_history[symbol])
-        for symbol in symbols
-        if symbol in closes_now and len(_history.get(symbol, ())) >= MIN_HIST
-    }
-
-    # --- exits ---------------------------------------------------------------
-    sells = []
+    orders = []
     selling = set()
-    for symbol in sorted(positions):
-        holding = positions[symbol]
-        qty = holding.qty
-        cost = holding.cost
-        track = _track.get(symbol)
-        if track is None:
-            # Held but untracked (should not happen): adopt deep-tier exits
-            # anchored at the current close rather than holding blind.
-            close = closes_now.get(symbol, 0.0)
-            track = {
+
+    # --- Exits first -------------------------------------------------
+    for symbol, holding in state.positions.items():
+        close = state.close(symbol)
+        if close is None:
+            continue
+        close = float(close)
+
+        tracked = _tracking.get(symbol)
+        if tracked is None:
+            # Untracked holding: adopt it as a fresh deep position.
+            tracked = {
                 "entry_t": t,
                 "entry_px": close,
                 "peak": close,
-                "kind": "deep",
-                "stage_done": True,
+                "tier": "deep",
             }
-            _track[symbol] = track
-        if qty <= 0 or cost <= 0:
-            continue
-        gain = state.value(symbol, qty) / cost - 1.0
-        close = closes_now.get(symbol)
-        rules = TIERS[track["kind"]]
-        trailing_hit = (
-            close is not None
-            and track["entry_px"] > 0
-            and close < track["peak"] * (1.0 - rules["trail"])
-            and track["peak"] / track["entry_px"] - 1.0 > rules["arm"]
-        )
-        if (
-            gain < rules["stop"]
-            or gain > rules["take_profit"]
-            or trailing_hit
-            or t - track["entry_t"] >= rules["hold"]
-        ):
-            sells.append(_sell(symbol, qty))
-            selling.add(symbol)
-            _cooldown[symbol] = t + COOLDOWN_BARS
-            # Tracking is left in place: it is cleared above once the symbol
-            # leaves positions, and if the sell is rejected the exit simply
-            # re-triggers next bar.
-
-    # --- entry / add candidates ----------------------------------------------
-    # (sort_key, symbol, kind, size_frac_of_equity, is_add); deepest first.
-    candidates = []
-    for symbol, f in feats.items():
-        deep = _is_deep(f)
-        if symbol in positions:
-            track = _track.get(symbol)
-            if symbol in selling or track is None:
-                continue
-            if (
-                track["kind"] == "deep"
-                and not track["stage_done"]
-                and deep
-                and closes_now[symbol] < track["entry_px"] * (1.0 - ADD_DROP)
-            ):
-                candidates.append(
-                    (min(f["dd8"], f["dd24"]), symbol, "deep", DEEP_ADD, True)
-                )
+            _tracking[symbol] = tracked
         else:
-            if t <= _cooldown.get(symbol, -1):
-                continue
-            if deep:
-                candidates.append(
-                    (min(f["dd8"] * 1.2, f["dd24"]), symbol, "deep", DEEP_FIRST, False)
-                )
-            elif f["r6"] <= -0.025 and f["r1"] >= 0.0:
-                candidates.append(
-                    (min(f["dd8"] * 1.2, f["dd24"]), symbol, "shal", SHALLOW_SIZE, False)
-                )
-    candidates.sort(key=lambda cand: (cand[0], cand[1]))
+            tracked["peak"] = max(tracked["peak"], close)
 
-    # --- size and place buys ---------------------------------------------------
-    buys = []
-    bought = set()
-    budget = int(cash * CASH_BUDGET_FRAC)  # sells do not add to this
-    spent = 0
-    exposure_used = sum(
-        state.value(symbol, positions[symbol].qty)
-        for symbol in positions
+        if holding.cost:
+            gain = state.value(symbol, holding.qty) / holding.cost - 1
+        else:
+            gain = 0
+
+        params = _TIERS[tracked["tier"]]
+
+        if tracked["entry_px"]:
+            peak_gain = tracked["peak"] / tracked["entry_px"] - 1
+        else:
+            peak_gain = 0
+
+        if (
+            gain < -params["stop"]
+            or gain > params["take_profit"]
+            or (
+                close < tracked["peak"] * (1 - params["trail"])
+                and peak_gain > params["trail_arm"]
+            )
+            or t - tracked["entry_t"] >= params["max_hold"]
+        ):
+            orders.append(
+                {
+                    "side": "sell",
+                    "symbol": symbol,
+                    "qty": holding.qty,
+                    "max_slippage_bps": _MAX_SLIPPAGE_BPS,
+                }
+            )
+            selling.add(symbol)
+            _cooldown_until[symbol] = t + (4 if gain > 0 else 6)
+            # Tracking is deliberately kept: if the sell is rejected
+            # the exit re-triggers next bar; once the position is
+            # gone the bar-start clearing rule removes it.
+
+    # --- Features ----------------------------------------------------
+    features = {}
+    for symbol in state.symbols:
+        closes = _closes.get(symbol, [])
+        if len(closes) < 8:
+            continue
+
+        def ret(horizon, closes=closes):
+            if len(closes) > horizon:
+                return closes[-1] / closes[-1 - horizon] - 1
+            return closes[-1] / closes[0] - 1
+
+        features[symbol] = {
+            "r1": ret(1),
+            "r6": ret(6),
+            "r8": ret(8),
+            "r24": ret(24),
+            "dd8": closes[-1] / max(closes[-8:]) - 1,
+            "dd24": closes[-1] / max(closes[-24:]) - 1,
+        }
+
+    # --- Entries -----------------------------------------------------
+    candidates = []
+    for symbol, feat in features.items():
+        if symbol in state.positions or symbol in selling:
+            continue
+        if t <= _cooldown_until.get(symbol, -1):
+            continue
+        if feat["r8"] <= -0.035 or feat["r24"] <= -0.050:
+            tier = "deep"
+        elif feat["r6"] <= -0.025 and feat["r1"] >= 0:
+            tier = "shal"
+        else:
+            continue
+        rank_key = min(feat["dd8"] * 1.2, feat["dd24"])
+        candidates.append((rank_key, symbol, tier, _TIERS[tier]["size"]))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    budget = int(state.cash * 0.995)
+    held_value = sum(
+        state.value(symbol, holding.qty)
+        for symbol, holding in state.positions.items()
         if symbol not in selling
     )
-    n_positions = len(positions) - len(selling)
+    exposure_room = _EXPOSURE_CAP * state.equity - held_value
+    effective_positions = sum(
+        1 for symbol in state.positions if symbol not in selling
+    )
+    bought = set()
 
-    for _key, symbol, kind, size_frac, is_add in candidates:
-        if not is_add and n_positions >= MAX_POSITIONS:
+    for _rank_key, symbol, tier, size in candidates:
+        if effective_positions >= _MAX_POSITIONS:
+            break
+        amount = _buy_amount(size, state.equity, budget, exposure_room)
+        if amount < _MIN_NOTIONAL:
             continue
-        held_value = (
-            state.value(symbol, positions[symbol].qty) if symbol in positions else 0
-        )
-        amount = int(
-            min(
-                size_frac * equity,
-                budget - spent,
-                EXPOSURE_CAP * equity - exposure_used,
-                PER_NAME_CAP * equity - held_value,
-            )
-        )
-        if amount < MIN_ORDER:
-            continue
-        buys.append(_buy(symbol, amount))
-        bought.add(symbol)
-        spent += amount
-        exposure_used += amount
-        if is_add:
-            _track[symbol]["stage_done"] = True
-        else:
-            n_positions += 1
-            _track[symbol] = {
-                "entry_t": t,
-                "entry_px": closes_now[symbol],
-                "peak": closes_now[symbol],
-                "kind": kind,
-                "stage_done": kind != "deep",
+        orders.append(
+            {
+                "side": "buy",
+                "symbol": symbol,
+                "notional_quote_units": amount,
+                "max_slippage_bps": _MAX_SLIPPAGE_BPS,
             }
+        )
+        budget -= amount
+        exposure_room -= amount
+        effective_positions += 1
+        bought.add(symbol)
+        close = float(state.close(symbol))
+        _tracking[symbol] = {
+            "entry_t": t,
+            "entry_px": close,
+            "peak": close,
+            "tier": tier,
+        }
 
-    # --- activity floor --------------------------------------------------------
-    # Quiet tape: from bar 34, every 4th bar, if fewer than 12 orders have
-    # gone out in total, buy the deepest current dip in small size (tracked
-    # as deep tier) so the trade-count guardrail is met with margin.
+    # --- Activity floor ----------------------------------------------
     if (
-        t >= ACTIVITY_START_T
-        and _orders_sent + len(sells) + len(buys) < ACTIVITY_MIN_ORDERS
+        t >= 34
+        and (_orders_sent + len(orders)) < 12
         and t % 4 == 0
-        and n_positions < MAX_POSITIONS
+        and effective_positions < _MAX_POSITIONS
     ):
-        pool = [
-            symbol
-            for symbol in feats
-            if symbol not in positions
-            and symbol not in bought
-            and t > _cooldown.get(symbol, -1)
-        ]
+        pool = []
+        for symbol, feat in features.items():
+            if symbol in state.positions or symbol in selling:
+                continue
+            if symbol in bought:
+                continue
+            if t <= _cooldown_until.get(symbol, -1):
+                continue
+            pool.append((min(feat["dd8"], feat["dd24"]), symbol))
         if pool:
-            symbol = min(
-                pool,
-                key=lambda s: (min(feats[s]["dd8"], feats[s]["dd24"]), s),
-            )
-            amount = int(
-                min(
-                    ACTIVITY_SIZE * equity,
-                    budget - spent,
-                    EXPOSURE_CAP * equity - exposure_used,
-                    PER_NAME_CAP * equity,
+            pool.sort(key=lambda item: (item[0], item[1]))
+            symbol = pool[0][1]
+            amount = _buy_amount(0.06, state.equity, budget, exposure_room)
+            if amount >= _MIN_NOTIONAL:
+                orders.append(
+                    {
+                        "side": "buy",
+                        "symbol": symbol,
+                        "notional_quote_units": amount,
+                        "max_slippage_bps": _MAX_SLIPPAGE_BPS,
+                    }
                 )
-            )
-            if amount >= MIN_ORDER:
-                buys.append(_buy(symbol, amount))
-                bought.add(symbol)
-                spent += amount
-                exposure_used += amount
-                n_positions += 1
-                _track[symbol] = {
+                budget -= amount
+                exposure_room -= amount
+                effective_positions += 1
+                close = float(state.close(symbol))
+                _tracking[symbol] = {
                     "entry_t": t,
-                    "entry_px": closes_now[symbol],
-                    "peak": closes_now[symbol],
-                    "kind": "deep",
-                    "stage_done": False,
+                    "entry_px": close,
+                    "peak": close,
+                    "tier": "deep",
                 }
 
-    orders = (sells + buys)[:MAX_ORDERS]
     _orders_sent += len(orders)
-    return orders
+    _t += 1
+    return orders[:16]
 
 
-makefun_bars.run(on_batch)
+if __name__ == "__main__":
+    makefun_bars.run(on_batch)
